@@ -131,6 +131,42 @@ export async function fetchGitHubRepos(username: string, token?: string): Promis
   }
 }
 
+export async function enrichTopReposWithReadmeCheck(
+  username: string,
+  repos: GithubRepo[],
+): Promise<void> {
+  const candidates = [...repos]
+    .filter((r) => !r.fork && !r.archived && (r.size ?? 100) > 0)
+    .sort((a, b) => b.stargazers_count - a.stargazers_count || (b.pushed_at ?? b.updated_at).localeCompare(a.pushed_at ?? a.updated_at))
+    .slice(0, 5);
+
+  await Promise.all(
+    candidates.map(async (repo) => {
+      const branch = repo.default_branch || "main";
+      for (const file of ["README.md", "readme.md"]) {
+        try {
+          const res = await fetch(
+            `https://raw.githubusercontent.com/${encodeURIComponent(username)}/${encodeURIComponent(repo.name)}/${encodeURIComponent(branch)}/${file}`,
+            { signal: AbortSignal.timeout(3_000) },
+          );
+          if (res.ok) {
+            const text = await res.text();
+            repo.hasRealReadme = text.trim().length > 0;
+            repo.readmeBytes = Buffer.byteLength(text, "utf8");
+            return;
+          }
+          if (res.status !== 404) break;
+        } catch {
+          // Network/timeout — leave unchecked rather than faking
+          return;
+        }
+      }
+      repo.hasRealReadme = false;
+      repo.readmeBytes = 0;
+    }),
+  );
+}
+
 export function computeLanguageDistribution(repos: GithubRepo[]): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const repo of repos) {
@@ -158,15 +194,16 @@ GitHub Profile:
 - Name: ${user.name ?? "Not set"}
 - Bio: ${user.bio ?? "Not set"}
 - Account age: since ${user.created_at.split("T")[0]} (${meta.accountAgeYears} years)
-- Public repos: ${user.public_repos} (${meta.ownedRepos} owned, non-fork)
+- Public repos: ${user.public_repos} (${meta.ownedRepos} owned non-fork, ${meta.substantiveRepos} substantive >20KB)
 - Followers: ${user.followers}
 - Total stars: ${meta.totalStars}
 - Total forks: ${meta.totalForks}
 - Most starred repo: ${repoStats.mostStarredRepo ?? "None"}
 - Languages: ${Object.keys(languageDist).join(", ") || "None"}
-- Days since last commit: ${meta.daysSinceLastCommit}
+- Days since last code push: ${meta.daysSinceLastCommit}
 - Active repo ratio (12mo): ${meta.activeRepoRatio}%
-- README/description coverage: ${meta.readmeCoverage}%
+- Real README.md coverage (top ${meta.readmeCheckedCount} repos checked): ${meta.readmeCoverage}%
+- Repo description coverage: ${meta.descriptionCoverage}%
 
 Deterministic Score: ${scoreBreakdown.total}/100
 - Repo Quality: ${scoreBreakdown.repoQuality}/30 — ${breakdown.repoQuality.reason}
@@ -245,6 +282,7 @@ async function _runAnalysis(username: string, token?: string): Promise<AnalysisD
     fetchGitHubRepos(username, token),
   ]);
 
+  await enrichTopReposWithReadmeCheck(user.login, repos);
   const languageDistribution = computeLanguageDistribution(repos);
   const scoreResult = calculateScore(user, repos, languageDistribution);
   const { flat: scoreBreakdown, meta } = scoreResult;
@@ -270,7 +308,7 @@ async function _runAnalysis(username: string, token?: string): Promise<AnalysisD
   const [saved] = await db
     .insert(analysesTable)
     .values({
-      username: user.login,
+      username: user.login.toLowerCase(),
       score: String(scoreBreakdown.total),
       hiringRecommendation: aiInsights.hiringRecommendation,
       avatarUrl: user.avatar_url,

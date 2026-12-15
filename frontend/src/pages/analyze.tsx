@@ -51,7 +51,7 @@ import {
 } from "@/hooks/useAnimations";
 import PageTransition from "@/components/layout/PageTransition";
 import WalkingLoader from "@/components/WalkingLoader";
-import { apiUrl, getAuthHeaders } from "@/hooks/useAuth";
+import { apiUrl, getAuthHeaders, useAuth } from "@/hooks/useAuth";
 
 function ScoreColor(score: number) {
   if (score >= 70) return "#16a34a"; // Green
@@ -134,6 +134,7 @@ export default function Analyze() {
   const insightsRef = useRef<HTMLDivElement>(null);
   const weekPlanRef = useRef<HTMLDivElement>(null);
 
+  const { user } = useAuth();
   // Live Refresh State
   const [isRefreshingLive, setIsRefreshingLive] = useState(false);
 
@@ -252,11 +253,14 @@ export default function Analyze() {
         // ignore
       }
 
-      fetch(apiUrl(`/api/ai/progress/${username.toLowerCase()}`), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-        body: JSON.stringify({ checked: arr }),
-      }).catch(() => {});
+      if (user && (user.role === "admin" || user.username.toLowerCase() === username.toLowerCase())) {
+        fetch(apiUrl(`/api/ai/progress/${username.toLowerCase()}`), {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+          body: JSON.stringify({ checked: arr }),
+        }).catch(() => {});
+      }
 
       return next;
     });

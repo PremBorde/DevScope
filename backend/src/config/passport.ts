@@ -17,8 +17,13 @@ passport.serializeUser((user: any, done) => {
   done(null, user.id);
 });
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 passport.deserializeUser(async (id: string, done) => {
   try {
+    if (typeof id !== "string" || !UUID_RE.test(id)) {
+      return done(null, false);
+    }
     const [user] = await db.select().from(users).where(eq(users.id, id));
     if (!user) return done(null, false);
     done(null, user);

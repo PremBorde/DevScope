@@ -12,6 +12,33 @@ const GITHUB_USERNAME_RE =
   /^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$|^[a-zA-Z0-9]$/;
 
 /**
+ * Validates and normalizes a GitHub username string to lowercase.
+ * Throws AppError(400) if invalid.
+ */
+export function normalizeGithubUsername(rawInput: string, fieldLabel = "Username"): string {
+  const raw = rawInput.trim();
+
+  if (!raw) {
+    throw new AppError(400, "validation_error", `${fieldLabel} is required`);
+  }
+  if (raw.length > 39) {
+    throw new AppError(400, "validation_error", `${fieldLabel} must be 39 characters or fewer`);
+  }
+  if (!GITHUB_USERNAME_RE.test(raw)) {
+    throw new AppError(
+      400,
+      "validation_error",
+      `Invalid GitHub username${fieldLabel !== "Username" ? ` (${fieldLabel})` : ""}. Use only letters, numbers, and hyphens (no leading/trailing hyphens).`,
+    );
+  }
+  if (/--/.test(raw)) {
+    throw new AppError(400, "validation_error", "GitHub usernames cannot contain consecutive hyphens");
+  }
+
+  return raw.toLowerCase();
+}
+
+/**
  * Returns middleware that validates a username path param.
  * Normalises it to lowercase on req.params after passing.
  *
@@ -19,32 +46,13 @@ const GITHUB_USERNAME_RE =
  */
 export function validateUsername(paramName = "username") {
   return (req: Request, _res: Response, next: NextFunction): void => {
-    const raw = ((req.params[paramName] as string) ?? "").trim();
-
-    if (!raw) {
-      next(new AppError(400, "validation_error", "Username is required"));
-      return;
-    }
-    if (raw.length > 39) {
-      next(new AppError(400, "validation_error", "Username must be 39 characters or fewer"));
-      return;
-    }
-    if (!GITHUB_USERNAME_RE.test(raw)) {
-      next(
-        new AppError(
-          400,
-          "validation_error",
-          "Invalid GitHub username. Use only letters, numbers, and hyphens (no leading/trailing hyphens).",
-        ),
+    try {
+      req.params[paramName] = normalizeGithubUsername(
+        (req.params[paramName] as string) ?? "",
       );
-      return;
+      next();
+    } catch (err) {
+      next(err);
     }
-    if (/--/.test(raw)) {
-      next(new AppError(400, "validation_error", "GitHub usernames cannot contain consecutive hyphens"));
-      return;
-    }
-
-    req.params[paramName] = raw.toLowerCase();
-    next();
   };
 }

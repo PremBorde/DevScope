@@ -44,3 +44,17 @@ export const compareLimiter = rateLimit({
     message: "Compare rate limit reached. You can compare up to 8 pairs per 15 minutes.",
   },
 });
+
+/**
+ * Limit for AI generation routes (/api/ai/roadmap, /interview-prep, /resume-bullets).
+ */
+export const aiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: isProd ? 20 : 200,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: {
+    error: "rate_limit",
+    message: "AI generation rate limit reached. Please try again in a few minutes.",
+  },
+});

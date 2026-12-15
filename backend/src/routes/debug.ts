@@ -1,89 +1,20 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { calculateScore } from "../services/scoring.service";
 import { getCached, setCached, CACHE_TTL_SECONDS } from "../services/github-cache.service";
+import {
+  fetchGitHubUser,
+  fetchGitHubRepos,
+  computeLanguageDistribution,
+} from "../services/analyze.service";
+import { validateUsername } from "../middleware/validate-username";
 
 const router = Router();
-
-interface GithubUser {
-  login: string;
-  name: string | null;
-  avatar_url: string;
-  bio: string | null;
-  location: string | null;
-  blog?: string | null;
-  email?: string | null;
-  public_repos: number;
-  followers: number;
-  following: number;
-  created_at: string;
-  html_url: string;
-  message?: string;
-}
-
-interface GithubRepo {
-  name: string;
-  description: string | null;
-  language: string | null;
-  stargazers_count: number;
-  forks_count: number;
-  updated_at: string;
-  fork: boolean;
-}
-
-async function fetchGitHubUser(username: string): Promise<GithubUser> {
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github.v3+json",
-    "User-Agent": "DevScope-AI-Scorer/1.0",
-    "Cache-Control": "no-cache",
-  };
-  if (process.env.GITHUB_TOKEN) {
-    headers.Authorization = `token ${process.env.GITHUB_TOKEN}`;
-  }
-  const res = await fetch(`https://api.github.com/users/${username}`, { headers });
-  if (res.status === 404) throw { status: 404, message: `GitHub user '${username}' not found` };
-  if (res.status === 429 || res.status === 403) throw { status: 429, message: "GitHub API rate limit exceeded" };
-  if (!res.ok) throw { status: 500, message: `GitHub API error: ${res.status}` };
-  return res.json() as Promise<GithubUser>;
-}
-
-async function fetchGitHubRepos(username: string): Promise<GithubRepo[]> {
-  const headers: Record<string, string> = {
-    Accept: "application/vnd.github.v3+json",
-    "User-Agent": "DevScope-AI-Scorer/1.0",
-    "Cache-Control": "no-cache",
-  };
-  if (process.env.GITHUB_TOKEN) {
-    headers.Authorization = `token ${process.env.GITHUB_TOKEN}`;
-  }
-  const res = await fetch(
-    `https://api.github.com/users/${username}/repos?per_page=100&sort=updated&type=owner`,
-    { headers }
-  );
-  if (!res.ok) return [];
-  return res.json() as Promise<GithubRepo[]>;
-}
-
-function computeLanguageDistribution(repos: GithubRepo[]): Record<string, number> {
-  const counts: Record<string, number> = {};
-  for (const repo of repos.filter(r => !r.fork)) {
-    if (repo.language) counts[repo.language] = (counts[repo.language] ?? 0) + 1;
-  }
-  const total = Object.values(counts).reduce((a, b) => a + b, 0);
-  if (total === 0) return {};
-  return Object.fromEntries(
-    Object.entries(counts).map(([k, v]) => [k, Math.round((v / total) * 1000) / 10])
-  );
-}
 
 // Cache key namespace for debug route (separate from full-analysis cache)
 const DEBUG_NAMESPACE = "__debug__";
 
-router.get("/:username", async (req: Request, res: Response) => {
-  const { username } = req.params;
-  if (!username || typeof username !== "string") {
-    res.status(400).json({ error: "bad_request", message: "Username is required" });
-    return;
-  }
+router.get("/:username", validateUsername(), async (req: Request, res: Response, next: NextFunction) => {
+  const username = req.params.username as string;
 
   const forceRefresh = req.query.fresh === "true" || req.query.force === "true";
 
@@ -143,15 +74,7 @@ router.get("/:username", async (req: Request, res: Response) => {
 
     res.json(response);
   } catch (err: unknown) {
-    const apiErr = err as { status?: number; message?: string };
-    if (apiErr.status === 404) {
-      res.status(404).json({ error: "not_found", message: apiErr.message });
-    } else if (apiErr.status === 429) {
-      res.status(429).json({ error: "rate_limit", message: apiErr.message });
-    } else {
-      req.log?.error({ err }, "debug-score failed");
-      res.status(500).json({ error: "internal_error", message: "Failed to compute score" });
-    }
+    next(err);
   }
 });
 

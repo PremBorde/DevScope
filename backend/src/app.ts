@@ -14,18 +14,14 @@ import { pool } from "@workspace/db";
 import path from "path";
 import fs from "fs";
 
+import { getSessionSecret } from "./config/session";
+
 const PgStore = ConnectPgSimple(session);
 
 const isProd = process.env.NODE_ENV === "production";
 
 // ── Session secret guard ────────────────────────────────────────────────────
-const sessionSecret = process.env.SESSION_SECRET;
-if (!sessionSecret) {
-  if (isProd) {
-    throw new Error("SESSION_SECRET environment variable is required in production");
-  }
-  logger.warn("SESSION_SECRET not set — using insecure dev fallback. Set it before deploying.");
-}
+const sessionSecret = getSessionSecret();
 
 // ── CORS allowed origins ────────────────────────────────────────────────────
 const replitDomains = (process.env.REPLIT_DOMAINS ?? "")
@@ -59,9 +55,10 @@ app.set("trust proxy", 1);
 // ── Security headers ────────────────────────────────────────────────────────
 app.use(
   helmet({
-    // API server returns JSON — relax CSP and keep the others
+    // API server returns JSON and cross-origin SVG badges
     contentSecurityPolicy: false,
     crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: "cross-origin" },
   }),
 );
 
@@ -110,7 +107,7 @@ app.use("/api", generalLimiter);
 app.use(
   session({
     name: "sid",
-    secret: sessionSecret ?? "dev-only-insecure-secret",
+    secret: sessionSecret,
     resave: false,
     saveUninitialized: false,
     store: new PgStore({

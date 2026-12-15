@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { generateContentWithFallback } from "@workspace/integrations-gemini-ai";
-import { redisGet, redisSet } from "../config/redis";
+import { getCachedKey, setCachedKey } from "../services/github-cache.service";
 import { AppError } from "../lib/errors";
 
 const router = Router();
@@ -28,13 +28,9 @@ router.post("/resume-bullets", async (req: Request, res: Response, next: NextFun
   }
 
   const cacheKey = `resume-bullets:${username.toLowerCase()}`;
-  const cached = await redisGet(cacheKey);
-  if (cached) {
-    try {
-      return res.json(JSON.parse(cached));
-    } catch {
-      // corrupt — continue
-    }
+  const hit = await getCachedKey(cacheKey);
+  if (hit) {
+    return res.json(hit.data);
   }
 
   const prompt = `You are a Principal Tech Recruiter and Resume Coach specializing in Silicon Valley FAANG and top startup resumes.
@@ -79,7 +75,7 @@ Return ONLY a valid JSON object in this exact shape:
       generatedAt: new Date().toISOString(),
     };
 
-    await redisSet(cacheKey, JSON.stringify(payload), CACHE_TTL);
+    await setCachedKey(cacheKey, payload, CACHE_TTL);
     return res.json(payload);
   } catch (err: any) {
     req.log?.warn({ err: err?.message || err, username }, "Gemini resume bullets failed — using fallback bullets");

@@ -15,6 +15,7 @@ export function getRedisClient(): Redis | null {
       enableOfflineQueue: false,
       connectTimeout: 2000,
       lazyConnect: true,
+      retryStrategy: (times) => (times <= 1 ? 200 : null),
     });
 
     client.on("connect", () => logger.info("Redis connected"));

@@ -1,9 +1,19 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { db, analysesTable } from "@workspace/db";
-import { eq, desc } from "drizzle-orm";
+import { desc, sql } from "drizzle-orm";
 import { analyzeUser } from "../services/analyze.service";
+import { normalizeGithubUsername } from "../middleware/validate-username";
 
 const router = Router();
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
 
 function getGrade(score: number): { grade: string; color: string; bg: string } {
   if (score >= 90) return { grade: "Tier S (Exceptional)", color: "#059669", bg: "#10B981" };
@@ -14,10 +24,18 @@ function getGrade(score: number): { grade: string; color: string; bg: string } {
 }
 
 // GET /api/badge/:username.svg
-router.get("/:username.svg", async (req: Request, res: Response) => {
+router.get("/:username.svg", async (req: Request, res: Response, next: NextFunction) => {
   const rawParam = req.params.username;
   const usernameParam = Array.isArray(rawParam) ? rawParam[0] : rawParam;
-  const username = String(usernameParam ?? "").replace(/\.svg$/, "").trim();
+  const rawUsername = String(usernameParam ?? "").replace(/\.svg$/, "");
+
+  let username: string;
+  try {
+    username = normalizeGithubUsername(rawUsername);
+  } catch (err) {
+    return next(err);
+  }
+  const safeUsername = escapeXml(username);
 
   let score = 70;
   try {
@@ -25,7 +43,7 @@ router.get("/:username.svg", async (req: Request, res: Response) => {
     const [latest] = await db
       .select({ score: analysesTable.score })
       .from(analysesTable)
-      .where(eq(analysesTable.username, username))
+      .where(sql`lower(${analysesTable.username}) = ${username}`)
       .orderBy(desc(analysesTable.analyzedAt))
       .limit(1);
 
@@ -62,7 +80,7 @@ router.get("/:username.svg", async (req: Request, res: Response) => {
 
   <!-- Left Text: Brand & Username -->
   <text x="44" y="27" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="800" letter-spacing="0.5">
-    DEVSCOPE AI <tspan fill="#A1A1AA" font-weight="500">| @${username}</tspan>
+    DEVSCOPE AI <tspan fill="#A1A1AA" font-weight="500">| @${safeUsername}</tspan>
   </text>
 
   <!-- Score Badge Pill -->

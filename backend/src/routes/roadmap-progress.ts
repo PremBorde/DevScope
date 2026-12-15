@@ -1,8 +1,10 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { redisGet, redisSet } from "../config/redis";
 import { AppError } from "../lib/errors";
+import { requireAuth, requireOwnerOrAdmin } from "../middleware/auth";
 
 const router = Router();
+const MAX_PROGRESS_ENTRIES = 500;
 const inMemoryProgress = new Map<string, { checked: string[]; updatedAt: string }>();
 
 function progressKey(username: string): string {
@@ -38,43 +40,39 @@ router.get("/progress/:username", async (req: Request, res: Response, next: Next
 });
 
 // POST /api/ai/roadmap/progress/:username
-router.post("/progress/:username", async (req: Request, res: Response, next: NextFunction) => {
-  const rawParam = req.params.username;
-  const usernameParam = Array.isArray(rawParam) ? rawParam[0] : rawParam;
-  const username = String(usernameParam ?? "").trim();
-  if (!username) {
-    return next(new AppError(400, "validation_error", "Username is required"));
-  }
-
-  // Authorization check: If logged in, prevent modifying another developer's progress
-  const authHeader = req.headers.authorization;
-  if (req.isAuthenticated?.() || authHeader?.startsWith("Bearer ")) {
-    const { resolveUser } = await import("../middleware/auth");
-    const user = resolveUser(req);
-    if (user && user.role !== "admin" && user.username.toLowerCase() !== username.toLowerCase()) {
-      return res.status(403).json({
-        error: "forbidden",
-        message: `Forbidden: You are signed in as @${user.username} and cannot modify the roadmap of @${username}.`,
-      });
+router.post(
+  "/progress/:username",
+  requireAuth,
+  requireOwnerOrAdmin("username"),
+  async (req: Request, res: Response, next: NextFunction) => {
+    const rawParam = req.params.username;
+    const usernameParam = Array.isArray(rawParam) ? rawParam[0] : rawParam;
+    const username = String(usernameParam ?? "").trim();
+    if (!username) {
+      return next(new AppError(400, "validation_error", "Username is required"));
     }
-  }
 
-  const { checked } = req.body as { checked: string[] };
-  if (!Array.isArray(checked)) {
-    return next(new AppError(400, "validation_error", "checked must be an array of task IDs"));
-  }
+    const { checked } = req.body as { checked: string[] };
+    if (!Array.isArray(checked)) {
+      return next(new AppError(400, "validation_error", "checked must be an array of task IDs"));
+    }
 
-  const payload = {
-    username: username.toLowerCase(),
-    checked,
-    updatedAt: new Date().toISOString(),
-  };
+    const payload = {
+      username: username.toLowerCase(),
+      checked,
+      updatedAt: new Date().toISOString(),
+    };
 
-  const key = progressKey(username);
-  await redisSet(key, JSON.stringify(payload), 60 * 60 * 24 * 30); // 30 days retention
-  inMemoryProgress.set(username.toLowerCase(), payload);
+    const key = progressKey(username);
+    await redisSet(key, JSON.stringify(payload), 60 * 60 * 24 * 30); // 30 days retention
+    if (!inMemoryProgress.has(username.toLowerCase()) && inMemoryProgress.size >= MAX_PROGRESS_ENTRIES) {
+      const oldestKey = inMemoryProgress.keys().next().value;
+      if (oldestKey !== undefined) inMemoryProgress.delete(oldestKey);
+    }
+    inMemoryProgress.set(username.toLowerCase(), payload);
 
-  return res.json(payload);
-});
+    return res.json(payload);
+  },
+);
 
 export default router;

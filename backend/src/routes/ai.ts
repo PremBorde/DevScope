@@ -1,6 +1,6 @@
 import { Router, Request, Response, NextFunction } from "express";
 import { generateContentWithFallback } from "@workspace/integrations-gemini-ai";
-import { redisGet, redisSet, redisDel } from "../config/redis";
+import { getCachedKey, setCachedKey, delCachedKey } from "../services/github-cache.service";
 import { AppError } from "../lib/errors";
 
 const router = Router();
@@ -213,18 +213,13 @@ router.post("/roadmap", async (req: Request, res: Response, next: NextFunction) 
   const key = cacheKey(username, role);
 
   if (regenerate) {
-    await redisDel(key);
+    await delCachedKey(key);
   } else {
-    const cached = await redisGet(key);
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        req.log?.info({ username, targetRole: role }, "Weekly roadmap served from cache");
-        res.json({ ...parsed, cached: true });
-        return;
-      } catch {
-        // Corrupt cache — continue to regenerate
-      }
+    const hit = await getCachedKey<Record<string, unknown>>(key);
+    if (hit) {
+      req.log?.info({ username, targetRole: role, source: hit.source }, "Weekly roadmap served from cache");
+      res.json({ ...hit.data, cached: true });
+      return;
     }
   }
 
@@ -283,7 +278,7 @@ router.post("/roadmap", async (req: Request, res: Response, next: NextFunction) 
     cached: false,
   };
 
-  await redisSet(key, JSON.stringify(payload), CACHE_TTL);
+  await setCachedKey(key, payload, CACHE_TTL);
   res.json(payload);
 });
 

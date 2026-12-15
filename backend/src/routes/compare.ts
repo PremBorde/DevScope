@@ -2,9 +2,10 @@ import { Router, Request, Response, NextFunction } from "express";
 import { analyzeUser, type AnalysisData } from "../services/analyze.service";
 import { generateContentWithFallback } from "@workspace/integrations-gemini-ai";
 import { logger } from "../lib/logger";
-import { redisGet, redisSet } from "../config/redis";
+import { getCachedKey, setCachedKey } from "../services/github-cache.service";
 import { AppError } from "../lib/errors";
 import { compareLimiter } from "../middleware/rate-limit";
+import { normalizeGithubUsername } from "../middleware/validate-username";
 
 const COMPARE_CACHE_TTL = 900; // 15 minutes
 
@@ -135,22 +136,11 @@ Return only the verdict text. No headers, no JSON, no markdown.`;
   }
 }
 
-// Validate a single GitHub username query param (user1 / user2)
-function validateQueryUsername(value: string, field: string): string {
-  const v = value.trim().toLowerCase();
-  if (!v) throw new AppError(400, "validation_error", `${field} is required`);
-  if (v.length > 39) throw new AppError(400, "validation_error", `${field} must be 39 characters or fewer`);
-  if (!/^[a-zA-Z0-9]([a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$|^[a-zA-Z0-9]$/.test(v)) {
-    throw new AppError(400, "validation_error", `${field} is not a valid GitHub username`);
-  }
-  return v;
-}
-
 router.get("/", compareLimiter, async (req: Request, res: Response, next: NextFunction) => {
   let user1: string, user2: string;
   try {
-    user1 = validateQueryUsername(String(req.query.user1 ?? ""), "user1");
-    user2 = validateQueryUsername(String(req.query.user2 ?? ""), "user2");
+    user1 = normalizeGithubUsername(String(req.query.user1 ?? ""), "user1");
+    user2 = normalizeGithubUsername(String(req.query.user2 ?? ""), "user2");
   } catch (err) {
     return next(err);
   }
@@ -159,18 +149,22 @@ router.get("/", compareLimiter, async (req: Request, res: Response, next: NextFu
     return next(new AppError(400, "validation_error", "user1 and user2 must be different usernames"));
   }
 
+  const forceRefresh = req.query.fresh === "true" || req.query.force === "true";
+
   try {
     const cacheKey = compareCacheKey(user1, user2);
-    const cached = await redisGet(cacheKey);
-    if (cached) {
-      logger.info({ user1, user2, cacheKey }, "[COMPARE CACHE HIT] Returning cached comparison");
-      res.json(JSON.parse(cached));
-      return;
+    if (!forceRefresh) {
+      const hit = await getCachedKey(cacheKey);
+      if (hit) {
+        logger.info({ user1, user2, cacheKey, source: hit.source }, "[COMPARE CACHE HIT] Returning cached comparison");
+        res.json(hit.data);
+        return;
+      }
     }
 
     const [result1, result2] = await Promise.all([
-      analyzeUser(user1),
-      analyzeUser(user2),
+      analyzeUser(user1, { forceRefresh }),
+      analyzeUser(user2, { forceRefresh }),
     ]);
 
     const base = buildBaseComparison(result1, user1, result2, user2);
@@ -179,7 +173,7 @@ router.get("/", compareLimiter, async (req: Request, res: Response, next: NextFu
 
     const responseBody = { user1: result1, user2: result2, comparison };
 
-    await redisSet(cacheKey, JSON.stringify(responseBody), COMPARE_CACHE_TTL);
+    await setCachedKey(cacheKey, responseBody, COMPARE_CACHE_TTL);
     logger.info(
       { user1, user2, cacheKey, ttl: COMPARE_CACHE_TTL },
       "[COMPARE CACHE SET] Cached comparison result",

@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from "express";
-import { verifyAuthToken } from "../routes/auth";
+import { verifyAuthToken } from "../lib/auth-token";
 import { AppError } from "../lib/errors";
 
 export interface AuthenticatedUser {

@@ -1,6 +1,6 @@
 import { Request, Response } from "express";
 import { db, analysesTable } from "@workspace/db";
-import { eq, asc } from "drizzle-orm";
+import { asc, sql } from "drizzle-orm";
 
 /**
  * Controller for historical analyses data.
@@ -27,7 +27,7 @@ export class AnalysesController {
           analyzedAt: analysesTable.analyzedAt,
         })
         .from(analysesTable)
-        .where(eq(analysesTable.username, username))
+        .where(sql`lower(${analysesTable.username}) = ${username}`)
         .orderBy(asc(analysesTable.analyzedAt));
 
       const trend = rows.map((r: any) => ({

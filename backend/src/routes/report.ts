@@ -9,7 +9,7 @@
 
 import { Router, Request, Response, NextFunction } from "express";
 import { db, analysesTable } from "@workspace/db";
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, sql } from "drizzle-orm";
 import { AppError } from "../lib/errors";
 import { validateUsername } from "../middleware/validate-username";
 
@@ -67,7 +67,7 @@ router.get(
       const [row] = await db
         .select()
         .from(analysesTable)
-        .where(eq(analysesTable.username, username))
+        .where(sql`lower(${analysesTable.username}) = ${username}`)
         .orderBy(desc(analysesTable.analyzedAt))
         .limit(1);
 

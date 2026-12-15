@@ -28,9 +28,6 @@ export class AnalyzeController {
 
     const token =
       (req.headers["x-github-token"] as string) ||
-      (req.headers["authorization"]?.startsWith("Bearer ")
-        ? req.headers["authorization"].slice(7)
-        : undefined) ||
       (req.user as any)?.githubAccessToken;
 
     try {

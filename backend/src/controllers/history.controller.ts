@@ -4,7 +4,12 @@ import {
   GetUserAnalysisHistoryParams,
 } from "@workspace/api-zod";
 import { db, analysesTable } from "@workspace/db";
-import { desc, eq, sql } from "drizzle-orm";
+import { desc, sql } from "drizzle-orm";
+import { redisGet, redisSet } from "../config/redis";
+
+const PLATFORM_STATS_CACHE_KEY = "stats:platform";
+const PLATFORM_STATS_TTL_SECONDS = 300; // 5 minutes
+let memoryStatsCache: { data: unknown; expiresAt: number } | null = null;
 
 /**
  * Controller for platform analysis history and statistics.
@@ -72,7 +77,7 @@ export class HistoryController {
           analyzedAt: analysesTable.analyzedAt,
         })
         .from(analysesTable)
-        .where(eq(analysesTable.username, username))
+        .where(sql`lower(${analysesTable.username}) = ${username.toLowerCase()}`)
         .orderBy(desc(analysesTable.analyzedAt));
 
       res.json(
@@ -96,6 +101,20 @@ export class HistoryController {
    */
   static async getPlatformStats(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
+      const cached = await redisGet(PLATFORM_STATS_CACHE_KEY);
+      if (cached) {
+        try {
+          res.json(JSON.parse(cached));
+          return;
+        } catch {
+          // corrupt cache — recompute
+        }
+      }
+      if (memoryStatsCache && memoryStatsCache.expiresAt > Date.now()) {
+        res.json(memoryStatsCache.data);
+        return;
+      }
+
       const [statsRow] = await db
         .select({
           totalAnalyses: sql<number>`count(*)::int`,
@@ -104,36 +123,45 @@ export class HistoryController {
         })
         .from(analysesTable);
 
-      const allRows = await db
+      const hiringRows = await db
         .select({
-          topLanguages: analysesTable.topLanguages,
-          hiringRecommendation: analysesTable.hiringRecommendation,
+          rec: analysesTable.hiringRecommendation,
+          cnt: sql<number>`count(*)::int`,
         })
-        .from(analysesTable);
+        .from(analysesTable)
+        .groupBy(analysesTable.hiringRecommendation);
 
-      const langCounts: Record<string, number> = {};
-      const hiringCounts = { strong_hire: 0, hire: 0, consider: 0, pass: 0 };
+      const langResult = await db.execute<{ lang: string; cnt: number }>(
+        sql`SELECT lang, count(*)::int AS cnt
+            FROM ${analysesTable}, unnest(${analysesTable.topLanguages}) AS lang
+            GROUP BY lang
+            ORDER BY cnt DESC
+            LIMIT 10`,
+      );
 
-      for (const row of allRows) {
-        for (const lang of row.topLanguages ?? []) {
-          langCounts[lang] = (langCounts[lang] ?? 0) + 1;
-        }
-        const rec = row.hiringRecommendation as keyof typeof hiringCounts;
-        if (rec in hiringCounts) hiringCounts[rec]++;
+      const hiringBreakdown = { strong_hire: 0, hire: 0, consider: 0, pass: 0 };
+      for (const row of hiringRows) {
+        const rec = row.rec as keyof typeof hiringBreakdown;
+        if (rec in hiringBreakdown) hiringBreakdown[rec] = row.cnt;
       }
 
-      const topLanguages = Object.entries(langCounts)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 10)
-        .map(([lang]) => lang);
+      const topLanguages = (langResult.rows ?? []).map((r) => r.lang);
 
-      res.json({
+      const payload = {
         totalAnalyses: statsRow?.totalAnalyses ?? 0,
         uniqueUsers: statsRow?.uniqueUsers ?? 0,
         avgScore: Math.round((statsRow?.avgScore ?? 0) * 10) / 10,
         topLanguages,
-        hiringBreakdown: hiringCounts,
-      });
+        hiringBreakdown,
+      };
+
+      await redisSet(PLATFORM_STATS_CACHE_KEY, JSON.stringify(payload), PLATFORM_STATS_TTL_SECONDS);
+      memoryStatsCache = {
+        data: payload,
+        expiresAt: Date.now() + PLATFORM_STATS_TTL_SECONDS * 1000,
+      };
+
+      res.json(payload);
     } catch (err) {
       next(err);
     }

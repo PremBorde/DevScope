@@ -4,9 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "cross-env NODE_ENV=development node ./build.mjs && node --enable-source-maps ./dist/index.mjs",
+    "dev": "cross-env NODE_ENV=development node ./build.mjs && node --env-file-if-exists=.env --env-file-if-exists=../.env --enable-source-maps ./dist/index.mjs",
     "build": "node ./build.mjs",
     "start": "node --enable-source-maps ./dist/index.mjs",
+    "test": "esbuild ./src/tests/core.test.ts --bundle --platform=node --format=cjs --external:pg-native --outfile=./dist/core.test.cjs && node --test ./dist/core.test.cjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

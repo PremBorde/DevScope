@@ -100,14 +100,30 @@ export function useAuth() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const authStatus = params.get("auth");
-    const token = params.get("token");
+    const code = params.get("code");
 
     if (authStatus === "success") {
-      if (token) {
-        setAuthToken(token);
-      }
       window.history.replaceState({}, "", window.location.pathname);
-      void fetchMe();
+      if (code) {
+        fetch(apiUrl("/api/auth/oauth/exchange"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ code }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.token) {
+              setAuthToken(data.token);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            void fetchMe();
+          });
+      } else {
+        void fetchMe();
+      }
     } else if (authStatus === "error" || authStatus === "denied") {
       window.history.replaceState({}, "", window.location.pathname);
       setState((prev) => ({

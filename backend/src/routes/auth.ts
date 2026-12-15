@@ -4,17 +4,17 @@ import crypto from "crypto";
 import { logger } from "../lib/logger";
 import { db, users } from "@workspace/db";
 import { eq, or } from "drizzle-orm";
+import { resolveUser } from "../middleware/auth";
+import { createAuthToken, verifyAuthToken } from "../lib/auth-token";
+import { getCachedKey, setCachedKey, delCachedKey } from "../services/github-cache.service";
+
+export { createAuthToken, verifyAuthToken };
 
 const router = Router();
 
 export const OAUTH_ENABLED = !!(
   process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET
 );
-
-const TOKEN_SECRET = process.env.SESSION_SECRET || "devscope-fallback-secret-key-32chars";
-
-// In-memory fallback user cache for resilience
-const userStore = new Map<string, any>();
 
 // ── Password Hashing & Verification (PBKDF2/SHA-512 NIST Standard) ──────────
 export function hashPassword(password: string): string {
@@ -34,46 +34,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
-// ── Token Management ────────────────────────────────────────────────────────
-export function createAuthToken(user: any): string {
-  const payload = JSON.stringify({
-    id: user.id || `user_${user.username}`,
-    githubId: String(user.githubId || user.id || ""),
-    username: user.username,
-    email: user.email || null,
-    displayName: user.displayName || null,
-    avatarUrl: user.avatarUrl || null,
-    profileUrl: user.profileUrl || `https://github.com/${user.username}`,
-    role: user.role || "developer",
-    permissions: user.permissions || [
-      "roadmap:save",
-      "interview:generate",
-      "resume:generate",
-      "badge:embed",
-      "dashboard:history",
-    ],
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
-  });
-  const b64Payload = Buffer.from(payload).toString("base64url");
-  const signature = crypto.createHmac("sha256", TOKEN_SECRET).update(b64Payload).digest("base64url");
-  return `${b64Payload}.${signature}`;
-}
-
-export function verifyAuthToken(token: string) {
-  try {
-    const [b64Payload, signature] = token.split(".");
-    if (!b64Payload || !signature) return null;
-    const expected = crypto.createHmac("sha256", TOKEN_SECRET).update(b64Payload).digest("base64url");
-    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
-      return null;
-    }
-    const data = JSON.parse(Buffer.from(b64Payload, "base64url").toString());
-    if (data.exp && data.exp < Date.now()) return null;
-    return data;
-  } catch {
-    return null;
-  }
-}
+// ── Token Management (in ../lib/auth-token) ──────────────────────────────────
 
 function getSpaBase(req: Request): string {
   if (process.env.FRONTEND_URL?.trim()) {
@@ -124,7 +85,12 @@ async function fetchGithubProfileInfo(ghUsername: string) {
     }
     const res = await fetch(`https://api.github.com/users/${encodeURIComponent(clean)}`, { headers });
     if (res.ok) {
-      const data = await res.json();
+      const data = (await res.json()) as {
+        id?: number;
+        name?: string;
+        avatar_url?: string;
+        html_url?: string;
+      };
       return {
         githubId: String(data.id || ""),
         displayName: data.name || clean,
@@ -192,19 +158,10 @@ router.post("/register", async (req: Request, res: Response) => {
 
   try {
     // 2. Check if username or email already registered
-    let existingUser = null;
-    try {
-      const [dbUser] = await db
-        .select()
-        .from(users)
-        .where(or(eq(users.username, cleanUsername), eq(users.email, cleanEmail)));
-      existingUser = dbUser;
-    } catch {
-      // Memory fallback
-      existingUser = Array.from(userStore.values()).find(
-        (u) => u.username.toLowerCase() === cleanUsername || (u.email && u.email.toLowerCase() === cleanEmail)
-      );
-    }
+    const [existingUser] = await db
+      .select()
+      .from(users)
+      .where(or(eq(users.username, cleanUsername), eq(users.email, cleanEmail)));
 
     if (existingUser) {
       return res.status(409).json({
@@ -227,26 +184,9 @@ router.post("/register", async (req: Request, res: Response) => {
       "dashboard:history",
     ];
 
-    let createdUser: any = null;
-    try {
-      const [newUser] = await db
-        .insert(users)
-        .values({
-          username: cleanUsername,
-          email: cleanEmail,
-          passwordHash,
-          githubId: ghInfo?.githubId || null,
-          displayName: ghInfo?.displayName || cleanUsername,
-          avatarUrl: ghInfo?.avatarUrl || `https://github.com/${cleanUsername}.png`,
-          profileUrl: ghInfo?.profileUrl || `https://github.com/${cleanUsername}`,
-          role,
-        })
-        .returning();
-      createdUser = { ...newUser, permissions };
-    } catch (err) {
-      logger.warn({ err }, "Database user insert failed, using memory store");
-      createdUser = {
-        id: `usr_${cleanUsername}_${Date.now()}`,
+    const [newUser] = await db
+      .insert(users)
+      .values({
         username: cleanUsername,
         email: cleanEmail,
         passwordHash,
@@ -255,12 +195,9 @@ router.post("/register", async (req: Request, res: Response) => {
         avatarUrl: ghInfo?.avatarUrl || `https://github.com/${cleanUsername}.png`,
         profileUrl: ghInfo?.profileUrl || `https://github.com/${cleanUsername}`,
         role,
-        permissions,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-      userStore.set(cleanUsername, createdUser);
-    }
+      })
+      .returning();
+    const createdUser = { ...newUser, permissions };
 
     // 4. Issue session and JWT
     req.logIn(createdUser, (err) => {
@@ -319,20 +256,10 @@ router.post("/login", async (req: Request, res: Response) => {
   }
 
   try {
-    let foundUser: any = null;
-    try {
-      const [dbUser] = await db
-        .select()
-        .from(users)
-        .where(or(eq(users.username, cleanIdentifier), eq(users.email, cleanIdentifier)));
-      foundUser = dbUser;
-    } catch {
-      foundUser = Array.from(userStore.values()).find(
-        (u) =>
-          u.username.toLowerCase() === cleanIdentifier ||
-          (u.email && u.email.toLowerCase() === cleanIdentifier)
-      );
-    }
+    const [foundUser] = await db
+      .select()
+      .from(users)
+      .where(or(eq(users.username, cleanIdentifier), eq(users.email, cleanIdentifier)));
 
     if (!foundUser) {
       return res.status(401).json({
@@ -377,13 +304,13 @@ router.post("/login", async (req: Request, res: Response) => {
             "dashboard:history",
           ];
 
-    foundUser.permissions = permissions;
+    const userWithPermissions = { ...foundUser, permissions };
 
-    req.logIn(foundUser, (err) => {
+    req.logIn(userWithPermissions, (err) => {
       if (err) logger.warn({ err }, "Session login warning during signin");
     });
 
-    const token = createAuthToken(foundUser);
+    const token = createAuthToken(userWithPermissions);
     logger.info({ username: foundUser.username }, "User signed in successfully");
 
     return res.json({
@@ -459,12 +386,8 @@ router.post("/signin/demo", async (req: Request, res: Response) => {
     ],
   };
 
-  req.logIn(user, (err) => {
-    if (err) logger.warn({ err }, "Demo session warning");
-  });
-
   const token = createAuthToken(user);
-  logger.info({ username: user.username }, "Demo sign-in executed");
+  logger.info({ username: user.username }, "Demo sign-in executed (stateless token)");
 
   return res.json({
     success: true,
@@ -475,58 +398,15 @@ router.post("/signin/demo", async (req: Request, res: Response) => {
 
 // ── GET /api/auth/me ──────────────────────────────────────────────────────
 router.get("/me", (req: Request, res: Response) => {
-  // 1. Check Passport session (cookie)
-  if (req.isAuthenticated() && req.user) {
-    const u = req.user as any;
+  const user = resolveUser(req);
+  if (user) {
     return res.json({
       user: {
-        id:          u.id,
-        githubId:    u.githubId,
-        username:    u.username,
-        email:       u.email || null,
-        displayName: u.displayName || null,
-        avatarUrl:   u.avatarUrl || null,
-        profileUrl:  u.profileUrl || `https://github.com/${u.username}`,
-        role:        u.role || "developer",
-        permissions: u.permissions || [
-          "roadmap:save",
-          "interview:generate",
-          "resume:generate",
-          "badge:embed",
-          "dashboard:history",
-        ],
+        ...user,
+        email: (req.user as any)?.email ?? null,
       },
       oauthEnabled: OAUTH_ENABLED,
     });
-  }
-
-  // 2. Check Authorization: Bearer token header
-  const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith("Bearer ")) {
-    const token = authHeader.slice(7).trim();
-    const tokenUser = verifyAuthToken(token);
-    if (tokenUser) {
-      return res.json({
-        user: {
-          id:          tokenUser.id,
-          githubId:    tokenUser.githubId,
-          username:    tokenUser.username,
-          email:       tokenUser.email || null,
-          displayName: tokenUser.displayName,
-          avatarUrl:   tokenUser.avatarUrl,
-          profileUrl:  tokenUser.profileUrl,
-          role:        tokenUser.role || "developer",
-          permissions: tokenUser.permissions || [
-            "roadmap:save",
-            "interview:generate",
-            "resume:generate",
-            "badge:embed",
-            "dashboard:history",
-          ],
-        },
-        oauthEnabled: OAUTH_ENABLED,
-      });
-    }
   }
 
   return res.json({ user: null, oauthEnabled: OAUTH_ENABLED });
@@ -560,19 +440,44 @@ router.get(
         return res.redirect(spaRedirect(req, "/?auth=error"));
       }
 
-      req.logIn(user, (loginErr) => {
+      req.logIn(user, async (loginErr) => {
         if (loginErr) {
           logger.error({ err: loginErr }, "Error logging in user after OAuth callback");
           return res.redirect(spaRedirect(req, "/?auth=error"));
         }
 
+        const code = crypto.randomBytes(32).toString("hex");
         const token = createAuthToken(user);
-        logger.info({ username: user.username }, "GitHub OAuth success — issuing token & session");
-        return res.redirect(spaRedirect(req, `/?auth=success&token=${encodeURIComponent(token)}`));
+        await setCachedKey(`oauth-code:${code}`, { token, user }, 60);
+        logger.info({ username: user.username }, "GitHub OAuth success — issuing one-time exchange code");
+        return res.redirect(spaRedirect(req, `/?auth=success&code=${code}`));
       });
     })(req, res, next);
   }
 );
+
+// ── POST /api/auth/oauth/exchange ──────────────────────────────────────────
+// Exchanges a short-lived single-use OAuth code for a Bearer token (split-deploy safe)
+router.post("/oauth/exchange", async (req: Request, res: Response) => {
+  const code = typeof req.body?.code === "string" ? req.body.code.trim() : "";
+  if (!code || !/^[a-f0-9]{64}$/.test(code)) {
+    return res.status(400).json({ error: "validation_error", message: "Invalid OAuth code." });
+  }
+
+  const key = `oauth-code:${code}`;
+  const hit = await getCachedKey<{ token: string; user: any }>(key);
+  await delCachedKey(key);
+
+  if (!hit) {
+    return res.status(401).json({ error: "invalid_code", message: "OAuth code expired or already used." });
+  }
+
+  return res.json({
+    success: true,
+    token: hit.data.token,
+    user: hit.data.user,
+  });
+});
 
 // ── POST /api/auth/logout ─────────────────────────────────────────────────
 router.post("/logout", (req: Request, res: Response) => {
