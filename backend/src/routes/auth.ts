@@ -226,7 +226,7 @@ router.post("/register", async (req: Request, res: Response) => {
     logger.error({ err }, "Error during registration");
     return res.status(500).json({
       error: "registration_failed",
-      message: err.message || "Failed to create account. Please try again.",
+      message: "Failed to create account. Please try again.",
     });
   }
 });
@@ -332,7 +332,7 @@ router.post("/login", async (req: Request, res: Response) => {
     logger.error({ err }, "Error during login");
     return res.status(500).json({
       error: "login_failed",
-      message: err.message || "Failed to sign in. Please try again.",
+      message: "Failed to sign in. Please try again.",
     });
   }
 });
